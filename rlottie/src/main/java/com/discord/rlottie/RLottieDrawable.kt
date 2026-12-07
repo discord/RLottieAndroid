@@ -445,7 +445,7 @@ open class RLottieDrawable : BitmapDrawable, Animatable {
     isRecycled = true
     checkRunningTasks()
     releaseNative()
-    if (loadFrameTask != null || cacheGenerateTask != null) {
+    if (nativePtr != 0L) {
       return
     }
     recycleResources()
