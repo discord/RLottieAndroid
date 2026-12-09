@@ -89,6 +89,12 @@ open class RLottieDrawable : BitmapDrawable, Animatable {
   private var nativePtr: Long = 0
   private val parentViews = ArrayList<WeakReference<View?>>()
 
+  // The frame and cache executors call into the native animation while the UI thread may recycle
+  // it. It is only freed once no thread is inside a native call, by whichever side finishes last.
+  private val nativeLock = Any()
+  private var nativeCallsInFlight = 0
+  private var nativeReleaseRequested = false
+
   private val uiRunnableNoFrame = Runnable {
     loadFrameTask = null
     decodeFrameFinishedInternal()
@@ -117,7 +123,7 @@ open class RLottieDrawable : BitmapDrawable, Animatable {
       return@Runnable
     }
     if (cacheGenerateTask != null) {
-      createCache(nativePtr, width, height)
+      withNativePtr { ptr -> createCache(ptr, width, height) }
       uiHandler.post(uiRunnableCacheFinished)
     }
   }
@@ -179,10 +185,7 @@ open class RLottieDrawable : BitmapDrawable, Animatable {
   }
 
   private val loadFrameRunnable = Runnable {
-    if (isRecycled) {
-      return@Runnable
-    }
-    if (nativePtr == 0L) {
+    if (isRecycled || nativePtr == 0L) {
       uiHandler.post(uiRunnableNoFrame)
       return@Runnable
     }
@@ -195,31 +198,34 @@ open class RLottieDrawable : BitmapDrawable, Animatable {
     }
     if (backgroundBitmap != null) {
       try {
-        if (pendingColorUpdates.isNotEmpty()) {
-          for ((key, value) in pendingColorUpdates) {
-            setLayerColor(nativePtr, key, value)
+        var result = -1
+        val ranNative = withNativePtr { ptr ->
+          try {
+            if (pendingColorUpdates.isNotEmpty()) {
+              for ((key, value) in pendingColorUpdates) {
+                setLayerColor(ptr, key, value)
+              }
+              pendingColorUpdates.clear()
+            }
+          } catch (ignore: Exception) {
           }
-          pendingColorUpdates.clear()
+
+          pendingReplaceColors?.let {
+            replaceColors(ptr, it.toIntArray())
+          }
+          pendingReplaceColors = null
+
+          result = getFrame(
+              ptr = ptr,
+              frame = currentFrame,
+              bitmap = backgroundBitmap!!,
+              w = width,
+              h = height,
+              stride = backgroundBitmap!!.rowBytes,
+              clear = true
+          )
         }
-      } catch (ignore: Exception) {
-      }
-
-      pendingReplaceColors?.let {
-        replaceColors(nativePtr, it.toIntArray())
-      }
-      pendingReplaceColors = null
-
-      try {
-        val result = getFrame(
-            ptr = nativePtr,
-            frame = currentFrame,
-            bitmap = backgroundBitmap!!,
-            w = width,
-            h = height,
-            stride = backgroundBitmap!!.rowBytes,
-            clear = true
-        )
-        if (result == -1) {
+        if (!ranNative || result == -1) {
           uiHandler.post(uiRunnableNoFrame)
           return@Runnable
         }
@@ -424,38 +430,70 @@ open class RLottieDrawable : BitmapDrawable, Animatable {
   }
 
   fun recycle() {
-   recycle(false);
+    recycle(false)
   }
 
-   fun recycle(calledByUs: Boolean = false) {
-    destroyWhenDone = true;
+  /**
+   * Stops the animation and frees its native memory and bitmaps. If a frame or cache task is still
+   * running, the native animation is freed as soon as that task leaves native code, and the
+   * bitmaps once the task's completion reaches the UI thread.
+   */
+  @Suppress("UNUSED_PARAMETER")
+  fun recycle(calledByUs: Boolean = false) {
+    destroyWhenDone = true
     isRunning = false
     isRecycled = true
     checkRunningTasks()
-    if (loadFrameTask != null || cacheGenerateTask != null) {
-        if (loadFrameTask != null && !calledByUs) {
-          loadFrameRunnableQueue.execute {
-            uiHandler.post {
-              loadFrameTask = null
-              recycle(true)
-            }
-          }
-        }
-        if (cacheGenerateTask != null && !calledByUs) {
-          lottieCacheGenerateQueue?.execute {
-            uiHandler.post {
-              cacheGenerateTask = null
-              recycle(true)
-            }
-          }
-        }
-        return
-    }
+    releaseNative()
     if (nativePtr != 0L) {
-        destroy(nativePtr)
-        nativePtr = 0
+      return
     }
-    recycleResources() 
+    recycleResources()
+  }
+
+  /**
+   * Runs [block] with the native pointer and returns true, or returns false without running it
+   * once the animation has been released.
+   */
+  private inline fun withNativePtr(block: (Long) -> Unit): Boolean {
+    val ptr = synchronized(nativeLock) {
+      if (nativeReleaseRequested || nativePtr == 0L) {
+        return false
+      }
+      nativeCallsInFlight++
+      nativePtr
+    }
+    try {
+      block(ptr)
+    } finally {
+      val ptrToDestroy = synchronized(nativeLock) {
+        nativeCallsInFlight--
+        takePtrToDestroyLocked()
+      }
+      if (ptrToDestroy != 0L) {
+        destroy(ptrToDestroy)
+      }
+    }
+    return true
+  }
+
+  private fun releaseNative() {
+    val ptrToDestroy = synchronized(nativeLock) {
+      nativeReleaseRequested = true
+      takePtrToDestroyLocked()
+    }
+    if (ptrToDestroy != 0L) {
+      destroy(ptrToDestroy)
+    }
+  }
+
+  private fun takePtrToDestroyLocked(): Long {
+    if (!nativeReleaseRequested || nativeCallsInFlight != 0 || nativePtr == 0L) {
+      return 0L
+    }
+    val ptr = nativePtr
+    nativePtr = 0
+    return ptr
   }
 
   fun setPlaybackMode(value: PlaybackMode) {
